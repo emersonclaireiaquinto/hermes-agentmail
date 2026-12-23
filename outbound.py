@@ -1,10 +1,13 @@
 """Outbound thread registry, contacted-senders tracking, and thread-history helpers for AgentMail.
 
-Persists two lightweight JSON files under ``~/.hermes/plugin-data/agentmail/``:
+Persists three lightweight JSON files under ``~/.hermes/plugin-data/agentmail/``:
   - ``outbound_threads.json``: threads initiated or forked by the assistant (``context_for_reply``,
     ``on_reply``, ``forked_from_thread_id``, ``forked_to_thread_ids``, ``last_message_id``).
   - ``contacted_senders.json``: addresses the assistant has initiated contact with so their replies are
     welcomed even if they start a brand-new thread (while cold-call strangers remain paused).
+  - ``thread_state.json``: per-thread prompt-framing state (``session_id``, ``rules_fingerprint``,
+    ``forked_to_count``) so follow-up turns stay compact across gateway restarts while automatically
+    re-injecting full rules whenever rules change or a session resets.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ logger = logging.getLogger(__name__)
 _OUTBOUND_LOCK = threading.RLock()
 _MAX_OUTBOUND_RECORDS = 1000
 _MAX_CONTACTED_RECORDS = 2000
+_MAX_THREAD_STATE_RECORDS = 2000
 
 
 def _now_iso() -> str:
@@ -36,6 +40,59 @@ def _outbound_file(policy=None) -> Path:
 
 def _contacted_file(policy=None) -> Path:
     return _plugin_data_root(policy) / "contacted_senders.json"
+
+
+def _thread_state_file(policy=None) -> Path:
+    return _plugin_data_root(policy) / "thread_state.json"
+
+
+def _load_thread_states(policy=None) -> Dict[str, Dict[str, Any]]:
+    path = _thread_state_file(policy)
+    with _OUTBOUND_LOCK:
+        if not path.exists():
+            return {}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, dict) else {}
+        except Exception as exc:
+            logger.warning("[AgentMail] Could not read %s: %s", path, exc)
+            return {}
+
+
+def get_thread_prompt_state(chat_id: str, policy=None) -> Optional[Dict[str, Any]]:
+    """Return persisted prompt-framing state for ``chat_id`` (survives gateway restarts)."""
+    if not chat_id:
+        return None
+    with _OUTBOUND_LOCK:
+        rec = _load_thread_states(policy).get(chat_id)
+        return dict(rec) if isinstance(rec, dict) else None
+
+
+def save_thread_prompt_state(
+    chat_id: str,
+    *,
+    rules_fingerprint: str,
+    session_id: str = "",
+    forked_to_count: int = 0,
+    policy=None,
+) -> None:
+    """Persist the last injected rules fingerprint and Hermes ``session_id`` for ``chat_id``."""
+    if not chat_id:
+        return
+    now = _now_iso()
+    with _OUTBOUND_LOCK:
+        data = _load_thread_states(policy)
+        existing = data.get(chat_id) if isinstance(data.get(chat_id), dict) else {}
+        data[chat_id] = {
+            "session_id": (session_id or existing.get("session_id") or "").strip(),
+            "rules_fingerprint": (rules_fingerprint or "").strip(),
+            "forked_to_count": int(forked_to_count or 0),
+            "updated_at": now,
+        }
+        if len(data) > _MAX_THREAD_STATE_RECORDS:
+            ordered = sorted(data.items(), key=lambda kv: str(kv[1].get("updated_at") or ""))
+            data = dict(ordered[-_MAX_THREAD_STATE_RECORDS:])
+        _atomic_write_json(_thread_state_file(policy), data)
 
 
 def _load_all(policy=None) -> Dict[str, Dict[str, Any]]:

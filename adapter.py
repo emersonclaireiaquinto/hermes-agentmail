@@ -66,7 +66,9 @@ from .guardrails import (
 from .outbound import (
     format_prior_thread_messages,
     get_outbound_thread,
+    get_thread_prompt_state,
     is_contacted_sender,
+    save_thread_prompt_state,
     update_outbound_thread_activity,
 )
 from .policy import (
@@ -129,6 +131,8 @@ class _ThreadState:
     awaiting_inbound_turn_finish: bool = False
     consecutive_auto_replies: int = 0
     last_rules_fingerprint: str = ""
+    last_session_id: str = ""
+    last_forked_to_count: int = 0
     last_message_id: str = ""
     inbound_count: int = 0
     outbound_count: int = 0
@@ -285,6 +289,27 @@ class AgentMailAdapter(BasePlatformAdapter):
             self._client.update_message_labels(inbox_id, message_id, add_labels=add_labels, remove_labels=["unread"])
         except Exception:
             logger.debug("[AgentMail] Best-effort label update failed for %s", message_id, exc_info=True)
+
+    async def _peek_active_session_id(self, source) -> str:
+        """Return the current non-resetting Hermes ``session_id`` for ``source``, or ``""`` if none/resetting."""
+        runner = getattr(self, "gateway_runner", None)
+        if runner is None:
+            return ""
+        try:
+            skey = self._source_session_key(source)
+            entry = await runner.async_session_store.lookup_by_session_key(skey)
+            if entry is None:
+                return ""
+            if getattr(entry, "suspended", False) or getattr(entry, "is_fresh_reset", False):
+                return ""
+            store = getattr(runner, "session_store", None)
+            if store is not None:
+                reset_fn = getattr(store, "_route_reset_reason", None)
+                if callable(reset_fn) and reset_fn(entry):
+                    return ""
+            return str(entry.session_id or "").strip()
+        except Exception:
+            return ""
 
     async def _ensure_origin_session_mounted(self, origin_session_key: str) -> bool:
         """Cold-restore a stored local (Desktop/Android/CLI) session into SessionAuthority after a gateway restart.
@@ -763,9 +788,44 @@ class AgentMailAdapter(BasePlatformAdapter):
             message_id=message_id,
         )
 
-        # Hybrid prior-thread handling: seed state.transcript silently for summaries, and pass only a
-        # compact pointer (plus brief opening snippet if the assistant initiated the thread) instead of
-        # dumping every prior message inline into context.
+        source = self.build_source(
+            chat_id=chat_id,
+            chat_name=f"{sender_name} — {state.subject[:60]}",
+            chat_type="dm",
+            user_id=sender_addr,
+            user_name=sender_name,
+            thread_id=thread_id,
+            message_id=message_id,
+        )
+
+        # Check persisted thread prompt state + active Hermes session_id so follow-up turns stay
+        # compact across gateway restarts, while automatically re-injecting full opening context
+        # whenever a session resets (/new, idle/daily reset) or rules/trust tier change.
+        active_session_id = await self._peek_active_session_id(source)
+        persisted_state = get_thread_prompt_state(chat_id, policy=policy)
+        same_session_in_ram = bool(
+            not is_new_thread
+            and (not active_session_id or not state.last_session_id or state.last_session_id == active_session_id)
+        )
+        same_session_on_disk = bool(
+            persisted_state
+            and active_session_id
+            and str(persisted_state.get("session_id") or "").strip() == active_session_id
+        )
+        is_opening_turn = not (same_session_in_ram or same_session_on_disk)
+        prior_rules_fp = (
+            state.last_rules_fingerprint
+            if same_session_in_ram
+            else (str(persisted_state.get("rules_fingerprint") or "") if same_session_on_disk else "")
+        )
+        prev_forked_to_count = (
+            state.last_forked_to_count
+            if same_session_in_ram
+            else (int(persisted_state.get("forked_to_count") or 0) if same_session_on_disk else 0)
+        )
+
+        # Hybrid prior-thread handling: seed state.transcript silently for summaries on first load
+        # after startup, and include the pointer block only on opening turns for a session.
         prior_thread_block = ""
         looks_like_reply = bool(
             outbound_rec is not None
@@ -783,41 +843,52 @@ class AgentMailAdapter(BasePlatformAdapter):
                 )
                 if prior_entries:
                     state.transcript = [*prior_entries, *state.transcript][-60:]
-                    prior_thread_block = (
-                        f"[Prior Thread History: {len(prior_entries)} earlier message(s) in thread `{thread_id}`. "
-                        f"Call `agentmail_read_thread(thread_id='{thread_id}')` if you need verbatim prior messages.]"
-                    )
+                    if is_opening_turn:
+                        prior_thread_block = (
+                            f"[Prior Thread History: {len(prior_entries)} earlier message(s) in thread `{thread_id}`. "
+                            f"Call `agentmail_read_thread(thread_id='{thread_id}')` if you need verbatim prior messages.]"
+                        )
             except Exception as exc:
                 logger.debug("[AgentMail] Thread backfill skipped for %s: %s", thread_id, exc)
 
         outbound_handoff = ""
+        forked_to_ids = list(outbound_rec.get("forked_to_thread_ids") or []) if outbound_rec else []
         if outbound_rec is not None:
-            handoff_lines = [f"[Outbound Thread Context — {policy.assistant_name} Initiated This Thread]"]
-            if outbound_rec.get("context_for_reply"):
-                handoff_lines.append(f"Goal / handoff context: {outbound_rec['context_for_reply']}")
-            if outbound_rec.get("opening_body") and is_new_thread:
-                opening_snip = " ".join(str(outbound_rec["opening_body"]).split())[:500]
-                handoff_lines.append(f"Your opening message snippet: {opening_snip}")
-            if outbound_rec.get("origin_session_id") and outbound_rec.get("origin_platform") != "agentmail":
-                handoff_lines.append(
-                    f"Originating planning session: `{outbound_rec['origin_session_id']}` "
-                    f"(platform={outbound_rec.get('origin_platform') or 'unknown'}; "
-                    "use `lcm_load_session` or `session_search` if you need deeper backstory)."
+            if is_opening_turn:
+                handoff_lines = [f"[Outbound Thread Context — {policy.assistant_name} Initiated This Thread]"]
+                if outbound_rec.get("context_for_reply"):
+                    handoff_lines.append(f"Goal / handoff context: {outbound_rec['context_for_reply']}")
+                if outbound_rec.get("opening_body"):
+                    opening_snip = " ".join(str(outbound_rec["opening_body"]).split())[:500]
+                    handoff_lines.append(f"Your opening message snippet: {opening_snip}")
+                if outbound_rec.get("origin_session_id") and outbound_rec.get("origin_platform") != "agentmail":
+                    handoff_lines.append(
+                        f"Originating planning session: `{outbound_rec['origin_session_id']}` "
+                        f"(platform={outbound_rec.get('origin_platform') or 'unknown'}; "
+                        "use `lcm_load_session` or `session_search` if you need deeper backstory)."
+                    )
+                if outbound_rec.get("forked_from_thread_id"):
+                    parent_tid = outbound_rec["forked_from_thread_id"]
+                    handoff_lines.append(
+                        f"Forked from parent thread `{parent_tid}` (use `agentmail_read_thread(thread_id='{parent_tid}')` if needed)."
+                    )
+                if forked_to_ids:
+                    kids = ", ".join(f"`{k}`" for k in forked_to_ids[-4:])
+                    handoff_lines.append(
+                        f"NOTE: Topics from this thread were previously forked to: {kids}. "
+                        "If this reply belongs on a forked thread, answer there or steer the sender back cleanly."
+                    )
+                outbound_handoff = "\n".join(handoff_lines)
+            elif len(forked_to_ids) > prev_forked_to_count:
+                kids = ", ".join(f"`{k}`" for k in forked_to_ids[-4:])
+                outbound_handoff = (
+                    f"[Fork Note: Topics from this thread were forked to {kids}. "
+                    "If this reply belongs on a forked thread, answer there or steer the sender back cleanly.]"
                 )
-            if outbound_rec.get("forked_from_thread_id"):
-                parent_tid = outbound_rec["forked_from_thread_id"]
-                handoff_lines.append(
-                    f"Forked from parent thread `{parent_tid}` (use `agentmail_read_thread(thread_id='{parent_tid}')` if needed)."
-                )
-            if outbound_rec.get("forked_to_thread_ids"):
-                kids = ", ".join(f"`{k}`" for k in outbound_rec["forked_to_thread_ids"][-4:])
-                handoff_lines.append(
-                    f"NOTE: Topics from this thread were previously forked to: {kids}. "
-                    "If this reply belongs on a forked thread, answer there or steer the sender back cleanly."
-                )
-            outbound_handoff = "\n".join(handoff_lines)
 
         # Format inbound prompt (trust-aware framing + handoff + hybrid pointers)
+        rules_fp = ""
+        send_full_rules = False
         if is_owner:
             parts = []
             if outbound_handoff:
@@ -831,7 +902,7 @@ class AgentMailAdapter(BasePlatformAdapter):
             prompt_text = "\n\n".join(p for p in parts if p)
         else:
             sender_ctx = ""
-            if is_new_thread and policy.senders.enabled:
+            if is_opening_turn and policy.senders.enabled:
                 try:
                     sender_ctx = await asyncio.to_thread(
                         build_sender_context_block,
@@ -850,10 +921,10 @@ class AgentMailAdapter(BasePlatformAdapter):
                 initiated_contact=initiated_contact,
             )
             send_full_rules = bool(
-                is_new_thread
+                is_opening_turn
                 or is_cold_stranger
                 or bool(auth_warning)
-                or state.last_rules_fingerprint != rules_fp
+                or prior_rules_fp != rules_fp
             )
             prompt_text = format_external_inbound_prompt(
                 sender_name=sender_name,
@@ -873,6 +944,9 @@ class AgentMailAdapter(BasePlatformAdapter):
                 compact=not send_full_rules,
             )
             state.last_rules_fingerprint = rules_fp
+            state.last_forked_to_count = len(forked_to_ids)
+            if active_session_id:
+                state.last_session_id = active_session_id
             if ingested_att_block:
                 prompt_text = f"{prompt_text}\n\n{ingested_att_block}"
 
@@ -882,16 +956,6 @@ class AgentMailAdapter(BasePlatformAdapter):
             else MessageType.PHOTO
             if has_img
             else MessageType.TEXT
-        )
-
-        source = self.build_source(
-            chat_id=chat_id,
-            chat_name=f"{sender_name} — {state.subject[:60]}",
-            chat_type="dm",
-            user_id=sender_addr,
-            user_name=sender_name,
-            thread_id=thread_id,
-            message_id=message_id,
         )
 
         event = MessageEvent(
@@ -905,13 +969,26 @@ class AgentMailAdapter(BasePlatformAdapter):
         )
 
         logger.info(
-            "[AgentMail] Dispatching inbound email (%s, thread=%s, %d chars, %d attachments)",
+            "[AgentMail] Dispatching inbound email (%s, thread=%s, %d chars, %d attachments, compact=%s)",
             "owner" if is_owner else "external",
             thread_id,
             len(body),
             len(media_urls),
+            "n/a" if is_owner else str(not send_full_rules),
         )
         await self.handle_message(event)
+
+        if not is_owner and rules_fp:
+            post_session_id = await self._peek_active_session_id(source) or active_session_id
+            if post_session_id:
+                state.last_session_id = post_session_id
+            save_thread_prompt_state(
+                chat_id,
+                rules_fingerprint=rules_fp,
+                session_id=post_session_id,
+                forked_to_count=len(forked_to_ids),
+                policy=policy,
+            )
 
     async def _download_attachments(
         self,

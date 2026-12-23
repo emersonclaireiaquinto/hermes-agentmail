@@ -232,6 +232,7 @@ Runtime state lives under `~/.hermes/plugin-data/agentmail/` (outside the plugin
 ├── contacted_senders.json       # Addresses the assistant has initiated contact with
 ├── ignored_senders.json         # Senders blocked via agentmail_ignore_email
 ├── outbound_threads.json        # Outbound/forked thread handoff & wake_origin metadata
+├── thread_state.json            # Restart-proof prompt fingerprint + session_id state
 └── senders/
     └── <slug>/
         ├── PROFILE.md           # Frontmatter (trust, emails, linked_paths) + durable notes
