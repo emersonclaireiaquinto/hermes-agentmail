@@ -1,0 +1,71 @@
+name: agentmail
+label: AgentMail
+kind: platform
+version: 1.0.0
+manifest_version: 2
+api_version: 1
+author: Emerson Claire
+homepage: https://github.com/emersonclaireiaquinto/hermes-agentmail
+tags: [email, agentmail, platform, messaging, guardrails]
+description: >
+  AgentMail (agentmail.to) two-way gateway platform plugin for Hermes Agent.
+  Streams real-time inbound email over WebSockets, enforces tool-call-only egress
+  for external threads (so the owner can privately chat with Hermes inside any email
+  thread), distinguishes verified owner/full-access/trusted/unknown senders with
+  SPF/DKIM/DMARC verification, pauses cold-call strangers, supports thread forking
+  and restart-proof wake_origin routing, maintains per-sender memory banks and
+  auto-ingested attachments, sends mobile push / Discord visibility alerts, escalates
+  sensitive asks to Kanban, and provides a live-reloaded external guardrail framework.
+provides_tools:
+  - agentmail_escalate_to_kanban
+  - agentmail_ignore_email
+  - agentmail_sender_profile
+  - agentmail_start_thread
+  - agentmail_reply_thread
+  - agentmail_read_thread
+provides_hooks:
+  - pre_tool_call
+requires_env:
+  - name: AGENTMAIL_API_KEY
+    description: "AgentMail API key from https://console.agentmail.to (starts with am_)"
+    prompt: "AgentMail API key"
+    url: "https://console.agentmail.to"
+    password: true
+    secret: true
+optional_env:
+  - name: AGENTMAIL_INBOX_ID
+    description: "AgentMail inbox address to listen on (e.g. agent@agentmail.to; auto-discovers first inbox if blank)"
+    prompt: "AgentMail inbox address"
+    password: false
+  - name: AGENTMAIL_OWNER_NAME
+    description: "Optional display name of the owner used in internal prompts & escalation cards (defaults to 'the owner')"
+    prompt: "Owner display name (optional)"
+    password: false
+  - name: AGENTMAIL_ASSISTANT_NAME
+    description: "Optional persona name your assistant signs emails with (defaults to 'Hermes')"
+    prompt: "Assistant name (optional)"
+    password: false
+  - name: AGENTMAIL_OWNER_EMAILS
+    description: "Comma-separated owner email addresses that receive full unrestricted Hermes access"
+    prompt: "Owner email address(es)"
+    password: false
+  - name: AGENTMAIL_ALLOWED_USERS
+    description: "Optional comma-separated allowlist of external email addresses (blank = allow all non-blocked senders)"
+    prompt: "Allowed senders (optional)"
+    password: false
+  - name: AGENTMAIL_ALLOW_ALL_USERS
+    description: "Allow external senders without env allowlist (true/false)"
+    prompt: "Allow all senders? (true/false)"
+    password: false
+  - name: AGENTMAIL_HOME_ADDRESS
+    description: "Default recipient address for cron / notification delivery"
+    prompt: "Home email address"
+    password: false
+  - name: AGENTMAIL_API_BASE_URL
+    description: "Optional REST API base URL override (defaults to https://api.agentmail.to/v0 or .eu)"
+    prompt: "API base URL (optional)"
+    password: false
+  - name: AGENTMAIL_WS_URL
+    description: "Optional WebSocket URL override (defaults to wss://ws.agentmail.to/v0 or .eu)"
+    prompt: "WebSocket URL (optional)"
+    password: false

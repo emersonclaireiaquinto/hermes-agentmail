@@ -1,0 +1,16 @@
+[project]
+name = "hermes-agentmail"
+version = "1.0.0"
+description = "Real-time two-way AgentMail email platform plugin for Hermes Agent with trust tiers, tool-call egress, thread forking, per-sender memory, and Kanban escalation"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Emerson Claire" }]
+requires-python = ">=3.11"
+dependencies = [
+  "websockets>=13.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/emersonclaireiaquinto/hermes-agentmail"
+Repository = "https://github.com/emersonclaireiaquinto/hermes-agentmail"
+Issues = "https://github.com/emersonclaireiaquinto/hermes-agentmail/issues"
