@@ -22,6 +22,7 @@ from .client import AgentMailClient, extract_message_body, normalize_email
 from .outbound import (
     get_outbound_thread,
     record_contacted_senders,
+    record_cross_session_outbound,
     record_outbound_thread,
     update_outbound_thread_activity,
 )
@@ -703,7 +704,9 @@ START_THREAD_SCHEMA: Dict[str, Any] = {
     "description": (
         "Initiate a new outbound AgentMail email thread (or fork an existing email thread onto a "
         "fresh topic/session) and register handoff context in outbound_threads.json plus "
-        "contacted_senders.json. With on_reply='auto' (default), emails sent from a live "
+        "contacted_senders.json. Prefer this tool whenever bringing up a new topic, pitch, or "
+        "request from a Desktop/Android/CLI session instead of tacking it onto an unrelated "
+        "existing email thread. With on_reply='auto' (default), emails sent from a live "
         "Desktop/Android/CLI session use 'wake_origin' (restart-proof: replies inject right back "
         "into the originating session so long agentic tasks resume with full context), while emails "
         "sent from cron routines or forked from an existing AgentMail thread use 'handle_in_email' "
@@ -769,7 +772,10 @@ REPLY_THREAD_SCHEMA: Dict[str, Any] = {
     "description": (
         "Send an email reply into an existing AgentMail thread. On external email threads, your "
         "normal assistant text is NEVER emailed (it stays private to the owner in the Hermes app), "
-        "so call this tool whenever you actually want to send an email reply to the recipient."
+        "so call this tool whenever you actually want to send an email reply to the recipient. "
+        "From a non-email (Desktop/Android/CLI) session, only use this when explicitly following "
+        "up on that exact existing thread's topic (e.g. an approved Kanban card); for a new topic "
+        "or pitch, use `agentmail_start_thread` instead so replies return to your active chat."
     ),
     "parameters": {
         "type": "object",
@@ -1027,6 +1033,15 @@ def handle_reply_thread(args: dict, **kwargs: Any) -> str:
         )
     if ctx.get("chat_id"):
         mark_turn_action(str(ctx["chat_id"]), "replied")
+    if str(ctx.get("thread_id") or "").strip() != thread_id:
+        record_cross_session_outbound(
+            thread_id,
+            body=body,
+            message_id=sent_id or message_id,
+            origin_session_id=(get_session_env("HERMES_SESSION_ID") or "").strip(),
+            origin_platform=(get_session_env("HERMES_SESSION_PLATFORM") or "").strip(),
+            policy=policy,
+        )
     if _REPLY_OBSERVER is not None:
         try:
             _REPLY_OBSERVER(thread_id, sent_id or message_id, body)

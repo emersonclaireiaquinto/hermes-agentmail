@@ -83,16 +83,68 @@ def save_thread_prompt_state(
     with _OUTBOUND_LOCK:
         data = _load_thread_states(policy)
         existing = data.get(chat_id) if isinstance(data.get(chat_id), dict) else {}
-        data[chat_id] = {
+        updated: Dict[str, Any] = {
             "session_id": (session_id or existing.get("session_id") or "").strip(),
             "rules_fingerprint": (rules_fingerprint or "").strip(),
             "forked_to_count": int(forked_to_count or 0),
             "updated_at": now,
         }
+        if existing.get("pending_external_outbounds"):
+            updated["pending_external_outbounds"] = existing["pending_external_outbounds"]
+        data[chat_id] = updated
         if len(data) > _MAX_THREAD_STATE_RECORDS:
             ordered = sorted(data.items(), key=lambda kv: str(kv[1].get("updated_at") or ""))
             data = dict(ordered[-_MAX_THREAD_STATE_RECORDS:])
         _atomic_write_json(_thread_state_file(policy), data)
+
+
+def record_cross_session_outbound(
+    chat_id: str,
+    *,
+    body: str,
+    message_id: str = "",
+    origin_session_id: str = "",
+    origin_platform: str = "",
+    policy=None,
+) -> None:
+    """Record an outbound reply sent into ``chat_id`` from a different session so the email session sees it on the next reply."""
+    if not chat_id or not body:
+        return
+    now = _now_iso()
+    entry = {
+        "sent_at": now,
+        "message_id": (message_id or "").strip(),
+        "origin_session_id": (origin_session_id or "").strip(),
+        "origin_platform": (origin_platform or "").strip(),
+        "body": body.strip()[:1500],
+    }
+    with _OUTBOUND_LOCK:
+        data = _load_thread_states(policy)
+        rec = dict(data.get(chat_id)) if isinstance(data.get(chat_id), dict) else {}
+        pending = list(rec.get("pending_external_outbounds") or [])
+        pending.append(entry)
+        rec["pending_external_outbounds"] = pending[-5:]
+        rec["updated_at"] = now
+        data[chat_id] = rec
+        if len(data) > _MAX_THREAD_STATE_RECORDS:
+            ordered = sorted(data.items(), key=lambda kv: str(kv[1].get("updated_at") or ""))
+            data = dict(ordered[-_MAX_THREAD_STATE_RECORDS:])
+        _atomic_write_json(_thread_state_file(policy), data)
+
+
+def consume_cross_session_outbounds(chat_id: str, policy=None) -> List[Dict[str, Any]]:
+    """Pop and return any outbound replies sent into ``chat_id`` from outside its own email session."""
+    if not chat_id:
+        return []
+    with _OUTBOUND_LOCK:
+        data = _load_thread_states(policy)
+        rec = data.get(chat_id)
+        if not isinstance(rec, dict) or not rec.get("pending_external_outbounds"):
+            return []
+        pending = [x for x in rec.pop("pending_external_outbounds", []) if isinstance(x, dict)]
+        data[chat_id] = rec
+        _atomic_write_json(_thread_state_file(policy), data)
+        return pending
 
 
 def _load_all(policy=None) -> Dict[str, Dict[str, Any]]:

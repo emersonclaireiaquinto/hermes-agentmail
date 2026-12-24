@@ -64,6 +64,7 @@ from .guardrails import (
     set_reply_observer,
 )
 from .outbound import (
+    consume_cross_session_outbounds,
     format_prior_thread_messages,
     get_outbound_thread,
     get_thread_prompt_state,
@@ -885,6 +886,20 @@ class AgentMailAdapter(BasePlatformAdapter):
                     f"[Fork Note: Topics from this thread were forked to {kids}. "
                     "If this reply belongs on a forked thread, answer there or steer the sender back cleanly.]"
                 )
+
+        cross_outbounds = consume_cross_session_outbounds(thread_id, policy=policy)
+        if not cross_outbounds and chat_id != thread_id:
+            cross_outbounds = consume_cross_session_outbounds(chat_id, policy=policy)
+        if cross_outbounds:
+            cross_lines = [f"[Outbound Reply Sent From Another Session — {policy.assistant_name}]"]
+            for item in cross_outbounds:
+                orig_plat = item.get("origin_platform") or "another session"
+                orig_sid = item.get("origin_session_id") or ""
+                src_label = f"{orig_plat} `{orig_sid}`" if orig_sid else orig_plat
+                ts_label = str(item.get("sent_at") or "")[:19]
+                cross_lines.append(f"- Sent via {src_label} ({ts_label}):\n  " + str(item.get("body") or "").replace("\n", "\n  "))
+            cross_block = "\n".join(cross_lines)
+            outbound_handoff = f"{outbound_handoff}\n\n{cross_block}" if outbound_handoff else cross_block
 
         # Format inbound prompt (trust-aware framing + handoff + hybrid pointers)
         rules_fp = ""
